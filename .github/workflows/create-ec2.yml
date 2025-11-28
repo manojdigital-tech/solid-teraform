@@ -1,0 +1,85 @@
+
+name: Create EC2 (ap-southeast-2)
+
+on:
+  workflow_dispatch:    # run manually from Actions tab
+  push:
+    branches: [ main ]  # optional: auto-provision on push
+
+permissions:
+  id-token: write       # required for OIDC
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-2
+  AMI_ID: ami-0eeab253db7e765a9
+  INSTANCE_TYPE: t3.micro
+  ROLE_ARN: arn:aws:iam::351818463816:role/GitHubActionsEC2Role
+
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: create-ec2-session
+
+      - name: Verify identity
+        run: aws sts get-caller-identity
+
+      - name: Create EC2 security group (if none)
+        id: sg
+        run: |
+          # Create a very basic SG that allows SSH from your IP (adjust CIDR!)
+          VPC_ID=$(aws ec2 describe-vpcs --query 'Vpcs[0].VpcId' --output text)
+          SG_ID=$(aws ec2 create-security-group \
+            --group-name gha-ec2-sg \
+            --description "SG for EC2 from GitHub Actions" \
+            --vpc-id "$VPC_ID" \
+            --query 'GroupId' --output text)
+          # Allow SSH from anywhere (CHANGE THIS to your CIDR)
+          aws ec2 authorize-security-group-ingress \
+            --group-id "$SG_ID" --protocol tcp --port 22 --cidr 0.0.0.0/0
+          echo "SG_ID=$SG_ID" >> $GITHUB_OUTPUT
+
+      - name: Pick a subnet (default VPC)
+        id: subnet
+        run: |
+          SUBNET_ID=$(aws ec2 describe-subnets \
+            --filters "Name=default-for-az,Values=true" \
+            --query 'Subnets[0].SubnetId' --output text)
+          echo "SUBNET_ID=$SUBNET_ID" >> $GITHUB_OUTPUT
+
+      - name: Launch instance
+        id: run
+        run: |
+          INSTANCE_JSON=$(aws ec2 run-instances \
+            --image-id "${{ env.AMI_ID }}" \
+            --instance-type "${{ env.INSTANCE_TYPE }}" \
+            --count 1 \
+            --subnet-id "${{ steps.subnet.outputs.SUBNET_ID }}" \
+            --security-group-ids "${{ steps.sg.outputs.SG_ID }}" \
+            --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=gha-ubuntu},{Key=Owner,Value=Manoj},{Key=Env,Value=dev}]')
+          INSTANCE_ID=$(echo "$INSTANCE_JSON" | jq -r '.Instances[0].InstanceId')
+          echo "INSTANCE_ID=$INSTANCE_ID" >> $GITHUB_OUTPUT
+
+      - name: Wait for public IP
+        id: ip
+        run: |
+          aws ec2 wait instance-running --instance-ids "${{ steps.run.outputs.INSTANCE_ID }}"
+          PUBLIC_IP=$(aws ec2 describe-instances --instance-ids "${{ steps.run.outputs.INSTANCE_ID }}" \
+            --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+          echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_OUTPUT
+          echo "Instance: ${{ steps.run.outputs.INSTANCE_ID }}  IP: $PUBLIC_IP"
+
+      - name: Output summary
+        run: |
+          echo "Instance ID: ${{ steps.run.outputs.INSTANCE_ID }}"
+          echo "Public IP  : ${{ steps.ip.outputs.PUBLIC_IP }}"
